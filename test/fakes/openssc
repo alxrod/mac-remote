@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Fake: records argv and SS_PASSWORD (separately) and behaves per $MODE:
+#   ok (default)  prints "connected:" and exits 0
+#   auth          fails authentication the way macOS 27 answers a wrong password, exits 1
+#   fail          prints $FAKE_STDERR (printf %b) before any "connected:" and exits 1
+#   drop          prints "connected:", then an error, and exits 1
+# Everything it knows goes to stderr too, as the real one would put a leaked password in its log.
+echo "$*" >"$FAKE/openssc.argv"
+echo "${SS_PASSWORD-}" >"$FAKE/openssc.env"
+case ${MODE:-ok} in
+ok) echo "connected: $*" >&2 ;;
+auth)
+  printf 'connecting to %s:5900 as alice...\nError: short proof\n' "$2" >&2
+  exit 1
+  ;;
+fail)
+  printf '%b' "$FAKE_STDERR" >&2
+  exit 1
+  ;;
+drop)
+  echo "connected: $*" >&2
+  echo "error: connection reset" >&2
+  exit 1
+  ;;
+esac

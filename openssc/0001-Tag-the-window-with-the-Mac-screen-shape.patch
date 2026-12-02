@@ -1,0 +1,140 @@
+From 0400e36cc5e49259593eaea4b2a9b6c118ec2a10 Mon Sep 17 00:00:00 2001
+From: Alex Rodriguez <>
+Date: Mon, 30 Nov 2026 13:41:51 -0500
+Subject: [PATCH] Tag the window with the Mac screen's shape on Hyprland
+
+Tiling stretches the picture to whatever tile the window gets. On
+Hyprland, tag the window `aspect:<w>x<h>` with the framebuffer size once
+Hyprland lists it, and swap the tag when the size changes, so a layout
+that keeps tagged windows at their shape (omarchy-canvas) draws the
+screen undistorted. hyprctl runs on a helper thread, never the UI
+thread. Outside Hyprland, or without hyprctl, nothing happens.
+---
+ crates/openssc/src/main.rs      |  7 +++
+ crates/openssc/src/shape_tag.rs | 78 +++++++++++++++++++++++++++++++++
+ 2 files changed, 85 insertions(+)
+ create mode 100644 crates/openssc/src/shape_tag.rs
+
+diff --git a/crates/openssc/src/main.rs b/crates/openssc/src/main.rs
+index a3faf42..c835ba5 100644
+--- a/crates/openssc/src/main.rs
++++ b/crates/openssc/src/main.rs
+@@ -39,6 +39,7 @@ mod filecopy;
+ mod manager;
+ mod platform;
+ mod render;
++mod shape_tag;
+ 
+ use platform::{chord, grab, momentum};
+ use render::{Filter, Scaler};
+@@ -1847,6 +1848,8 @@ struct App {
+     filter: Filter,
+     window_size: Option<(f64, f64)>,
+     size_pending: bool,
++    /// The remote screen's shape, told to Hyprland as a window tag.
++    shape_tag: shape_tag::ShapeTag,
+     surface_size: (u32, u32),
+     last_pointer_sent: Instant,
+     pending_pointer: Option<(u16, u16, u8)>,
+@@ -2013,6 +2016,7 @@ impl App {
+             scaler: None,
+             filter,
+             size_pending: window_size.is_none(),
++            shape_tag: shape_tag::ShapeTag::new(),
+             window_size,
+             surface_size: (0, 0),
+             last_pointer_sent: Instant::now() - Duration::from_millis(100),
+@@ -3751,6 +3755,9 @@ impl ApplicationHandler<UserEvent> for App {
+ 
+     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+         grab::beat_ui();
++        if self.window.is_some() {
++            self.shape_tag.update(self.fb_w, self.fb_h);
++        }
+         if let Some(evdev) = &self.evdev_grab {
+             evdev.beat();
+         }
+diff --git a/crates/openssc/src/shape_tag.rs b/crates/openssc/src/shape_tag.rs
+new file mode 100644
+index 0000000..5cd5dfd
+--- /dev/null
++++ b/crates/openssc/src/shape_tag.rs
+@@ -0,0 +1,78 @@
++//! Tells Hyprland the remote screen's shape as the window tag `aspect:<w>x<h>`, so a layout
++//! that keeps tagged windows at their shape (omarchy-canvas) never stretches the picture.
++//! Outside Hyprland, or without `hyprctl`, it does nothing.
++
++use std::process::{Command, Stdio};
++use std::sync::mpsc::{self, Sender};
++use std::thread;
++use std::time::Duration;
++
++pub struct ShapeTag {
++    tx: Option<Sender<(u16, u16)>>,
++    sent: Option<(u16, u16)>,
++}
++
++impl ShapeTag {
++    pub fn new() -> Self {
++        let tx = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").map(|_| {
++            let (tx, rx) = mpsc::channel::<(u16, u16)>();
++            // hyprctl runs off the UI thread, one change at a time and in order.
++            thread::spawn(move || {
++                let pid = std::process::id();
++                let mut tagged: Option<String> = None;
++                while let Ok(first) = rx.recv() {
++                    if tagged.is_none() && !wait_for_window(pid) {
++                        return;
++                    }
++                    let (w, h) = rx.try_iter().last().unwrap_or(first);
++                    let tag = format!("aspect:{w}x{h}");
++                    if tagged.as_deref() == Some(tag.as_str()) {
++                        continue;
++                    }
++                    if let Some(old) = tagged.take() {
++                        tag_window(pid, &format!("-{old}"));
++                    }
++                    tag_window(pid, &format!("+{tag}"));
++                    tagged = Some(tag);
++                }
++            });
++            tx
++        });
++        Self { tx, sent: None }
++    }
++
++    /// The window shows a `w`×`h` framebuffer. Only changes reach Hyprland.
++    pub fn update(&mut self, w: u16, h: u16) {
++        if w == 0 || h == 0 || self.sent == Some((w, h)) {
++            return;
++        }
++        self.sent = Some((w, h));
++        if let Some(tx) = &self.tx {
++            let _ = tx.send((w, h));
++        }
++    }
++}
++
++/// A window can only be tagged once Hyprland has mapped it, and `hyprctl dispatch` answers
++/// "ok" either way, so wait until the window is listed (up to 10 s).
++fn wait_for_window(pid: u32) -> bool {
++    let line = format!("\tpid: {pid}\n");
++    for _ in 0..100 {
++        match Command::new("hyprctl").arg("clients").stderr(Stdio::null()).output() {
++            Ok(out) if String::from_utf8_lossy(&out.stdout).contains(&line) => return true,
++            Ok(_) => thread::sleep(Duration::from_millis(100)),
++            Err(_) => return false,
++        }
++    }
++    eprintln!("shape tag: Hyprland never listed this window");
++    false
++}
++
++fn tag_window(pid: u32, tag: &str) {
++    let call = format!("hl.dsp.window.tag({{ tag = \"{tag}\", window = \"pid:{pid}\" }})");
++    let _ = Command::new("hyprctl")
++        .args(["dispatch", &call])
++        .stdout(Stdio::null())
++        .stderr(Stdio::null())
++        .status();
++}

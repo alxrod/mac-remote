@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Fake omarchy: records calls to $FAKE/calls. `plugin enable` fails the first
+# $FAKE_ENABLE_FAILS times (counted in $FAKE/enable.tries), like a shell that hasn't seen the
+# plugin yet; it marks the plugin enabled in $FAKE/enabled.<id>, and `plugin disable` clears it.
+# `plugin list --json` lists the plugin folders under ~/.config/omarchy/plugins, or fails when
+# FAKE_SHELL=down (no Omarchy shell running).
+echo "omarchy $*" >>"$FAKE/calls"
+[[ ${1:-} == plugin ]] || exit 0
+case ${2:-} in
+enable)
+  tries=$(($(cat "$FAKE/enable.tries" 2>/dev/null || echo 0) + 1))
+  echo "$tries" >"$FAKE/enable.tries"
+  ((tries > ${FAKE_ENABLE_FAILS:-0})) || exit 1
+  touch "$FAKE/enabled.$3"
+  ;;
+disable) rm -f "$FAKE/enabled.$3" ;;
+list)
+  [[ ${FAKE_SHELL:-} != down ]] || exit 1
+  for dir in "${XDG_CONFIG_HOME:-$HOME/.config}"/omarchy/plugins/*/; do
+    [[ -d $dir ]] || continue
+    id=$(basename "$dir")
+    jq -n --arg id "$id" --argjson on "$([[ -e $FAKE/enabled.$id ]] && echo true || echo false)" '{id: $id, enabled: $on}'
+  done | jq -s .
+  ;;
+esac

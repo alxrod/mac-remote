@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Fake: two macOS peers (one offline) and one Linux peer.
+[[ $1 == status && $2 == --json ]] || exit 1
+cat <<'JSON'
+{"Peer":{
+  "a":{"HostName":"my-mac","OS":"macOS","TailscaleIPs":["100.64.0.10","fd7a::1"],"Online":true},
+  "b":{"HostName":"old-mac","OS":"macOS","TailscaleIPs":["100.64.0.12"],"Online":false},
+  "c":{"HostName":"server","OS":"linux","TailscaleIPs":["100.64.0.13"],"Online":true}}}
+JSON

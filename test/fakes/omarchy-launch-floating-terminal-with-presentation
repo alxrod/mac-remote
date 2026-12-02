@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Fake: records the command the terminal would run, without opening a window.
+echo "$*" >>"$FAKE/terminal"

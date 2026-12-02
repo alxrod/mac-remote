@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Fake: one line per notification in $FAKE/notify, arguments separated by a tab.
+# Also records any SS_PASSWORD it inherited, which must always be empty.
+(IFS=$'\t'; echo "$*") >>"$FAKE/notify"
+echo "${SS_PASSWORD-}" >>"$FAKE/notify.env"

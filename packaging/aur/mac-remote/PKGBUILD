@@ -1,0 +1,73 @@
+# Maintainer: Alex Rodriguez
+# Control a Mac from Omarchy through macOS Screen Sharing. The viewer is openssc
+# (https://github.com/tai/openssc, MIT), built from source at a pinned commit with mac-remote's
+# patch applied (openssc/*.patch in the mac-remote tarball). It goes to /usr/lib/mac-remote, out
+# of PATH, so it never clashes with another openssc package.
+#
+# Nothing here is per user: each user runs `mac-remote enable` (see mac-remote.install). Their
+# Macs (~/.config/mac-remote/macs.json) and passwords (the keyring) never enter the package.
+pkgname=mac-remote
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Control a Mac from Omarchy through macOS Screen Sharing, every key going to the Mac in fullscreen"
+arch=('x86_64' 'aarch64')
+url="https://github.com/alxrod/mac-remote"
+license=('MIT')
+# mac-connect and mac-remote: bash, jq, secret-tool (libsecret), timeout and install (coreutils),
+# cmp (diffutils), awk, grep, setsid (util-linux), the omarchy-menu-*/notification/terminal
+# helpers, omarchy and omarchy-shell (omarchy), hyprctl and the Lua config (hyprland).
+# openssc: glibc and libgcc, plus libwayland-client and libxkbcommon, which winit loads at runtime.
+depends=('bash' 'coreutils' 'diffutils' 'gawk' 'grep' 'util-linux' 'jq' 'libsecret'
+  'hyprland' 'omarchy'
+  'glibc' 'libgcc' 'wayland' 'libxkbcommon')
+optdepends=('tailscale: list the Macs on your tailnet under Add Mac')
+makedepends=('rust' 'pkgconf')
+checkdepends=('lua')
+install=mac-remote.install
+# openssc's release profile already uses thin LTO; makepkg's own -flto flags don't apply to Rust.
+options=('!lto')
+# The head of tai/openssc#1 (a fix without which macOS 27 drops every session right after
+# connecting). GitHub serves a pull request's commits from the upstream repo's archive URL.
+# Move it to the merge commit once that pull request is merged.
+_openssc_commit=e619bccefa04709a73de4d43f4407bc0144cd08e
+source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz"
+  "openssc-$_openssc_commit.tar.gz::https://github.com/tai/openssc/archive/$_openssc_commit.tar.gz")
+# TODO: v0.1.0 isn't tagged yet. Once it is, replace SKIP with the tarball's checksum
+# (updpkgsums), then regenerate .SRCINFO.
+sha256sums=('SKIP'
+  'e74e895fb0c26fbc85c0e4d66e1bee07ac33b9a33ffda68fd94d3f84850006f0')
+
+prepare() {
+  cd "openssc-$_openssc_commit"
+  local patch
+  for patch in "$srcdir/$pkgname-$pkgver"/openssc/*.patch; do
+    echo "Applying ${patch##*/}"
+    patch -Np1 -i "$patch"
+  done
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "openssc-$_openssc_commit"
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release -p openssc
+}
+
+check() {
+  # mac-remote's own tests: sealed, offline, against fake desktop commands.
+  cd "$pkgname-$pkgver"
+  bash test/mac-connect.sh
+  bash test/enable.sh
+  lua test/mac-remote_test.lua
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 bin/mac-remote bin/mac-connect -t "$pkgdir/usr/bin/"
+  install -Dm644 hypr/mac-remote.lua "$pkgdir/usr/share/mac-remote/mac-remote.lua"
+  install -Dm644 plugin/* -t "$pkgdir/usr/share/mac-remote/plugin/"
+  install -Dm755 "$srcdir/openssc-$_openssc_commit/target/release/openssc" "$pkgdir/usr/lib/mac-remote/openssc"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$srcdir/openssc-$_openssc_commit/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/openssc-LICENSE"
+}

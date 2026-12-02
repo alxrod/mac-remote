@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Fake hyprctl: records calls to $FAKE/calls. Never talks to a compositor.
+# FAKE_HYPRCTL=stale: only `--instance 0 …` reaches Hyprland (the inherited signature is stale).
+# FAKE_HYPRCTL=down: nothing reaches Hyprland.
+echo "hyprctl $*" >>"$FAKE/calls"
+case ${FAKE_HYPRCTL:-} in
+  stale) [[ ${1:-} == --instance ]] || { echo "Couldn't connect to the socket. (4)"; exit 4; } ;;
+  down) echo "Couldn't connect to the socket. (4)"; exit 4 ;;
+esac
+echo ok

@@ -1,0 +1,16 @@
+post_install() {
+  echo "mac-remote: run 'mac-remote enable' as your user (not root) to turn it on:"
+  echo "  it loads the Hyprland module, adds Remote to the Omarchy menu and enables the shell plugin."
+  echo "  Then press Super+Shift+R, or Super+Space → Remote, and choose Add Mac."
+}
+
+post_upgrade() {
+  echo "mac-remote: run 'mac-remote enable' again as each user to refresh their copy of the shell"
+  echo "  plugin; the Hyprland module is picked up on the next Hyprland reload by itself."
+}
+
+pre_remove() {
+  echo "mac-remote: run 'mac-remote disable' as each user first, to remove the menu row and the"
+  echo "  shell plugin. If you forget, the Hyprland module simply stops loading once the package is gone."
+  echo "  Your Macs (~/.config/mac-remote) and their passwords in the keyring are never removed."
+}

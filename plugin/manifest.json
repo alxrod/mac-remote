@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "mac-remote.controls",
+  "name": "Mac remote controls",
+  "version": "0.1.0",
+  "author": "alxrod",
+  "description": "Lock and fullscreen buttons over a fullscreen Mac screen.",
+  "kinds": ["panel"],
+  "entryPoints": { "panel": "Controls.qml" }
+}

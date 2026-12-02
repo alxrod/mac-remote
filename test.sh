@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Run every test. Sealed and offline: a scratch HOME, fakes first on PATH, and guards that block
+# the real omarchy*, hypr*, systemctl, tailscale, keyring and viewer commands (test/lib.sh).
+# Needs bash, jq and lua; makepkg is optional (the .SRCINFO comparison).
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+
+echo "-- mac-connect"
+bash test/mac-connect.sh
+echo "-- mac-remote enable / disable / status"
+bash test/enable.sh
+echo "-- hypr/mac-remote.lua"
+lua test/mac-remote_test.lua
+echo "-- packaging"
+bash test/packaging.sh

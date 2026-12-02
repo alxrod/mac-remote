@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+# mac-remote: turn mac-remote on or off for your user on an Omarchy machine.
+#
+#   mac-remote enable    load the Hyprland module, add the Remote menu row, install and enable
+#                        the shell plugin, reload Hyprland. Safe to re-run; run it again after
+#                        a package upgrade to refresh your copy of the shell plugin.
+#   mac-remote disable   undo enable. Your Macs (macs.json) and their passwords stay.
+#   mac-remote status    show what is installed and enabled
+#
+# The package puts everything shared in /usr (mac-connect, the patched openssc, the module and
+# the plugin). enable only writes three things in your home:
+#   ~/.local/state/omarchy/toggles/hypr/mac-remote.lua   a stub Omarchy's Hyprland config already
+#       loads; it runs the packaged module only while that exists, so removing the package
+#       never breaks the config
+#   ~/.config/omarchy/extensions/omarchy-menu.jsonc      a marker line and the "remote" row
+#   ~/.config/omarchy/plugins/mac-remote.controls/       a copy of the plugin (Omarchy refuses
+#       symlinked plugins)
+set -euo pipefail
+
+SHARE=${MAC_REMOTE_SHARE:-/usr/share/mac-remote}
+MODULE=$SHARE/mac-remote.lua
+PLUGIN_SRC=$SHARE/plugin
+PLUGIN_ID=mac-remote.controls
+
+config_home=${XDG_CONFIG_HOME:-$HOME/.config}
+state_home=${XDG_STATE_HOME:-$HOME/.local/state}
+STUB=$state_home/omarchy/toggles/hypr/mac-remote.lua
+PLUGIN_DIR=$config_home/omarchy/plugins/$PLUGIN_ID
+MENU_FILE=$config_home/omarchy/extensions/omarchy-menu.jsonc
+MACS=$config_home/mac-remote/macs.json
+# Literal text written into the menu file; nothing here should expand.
+# shellcheck disable=SC2016
+MENU_MARK='  // mac-remote: added by `mac-remote enable`, removed by `mac-remote disable`'
+MENU_ROW='  "remote": {"icon":"","label":"Remote","description":"Connect to a Mac","action":"mac-connect pick"},'
+# disable removes lines holding either; the marker's prefix also matches older installs' markers.
+MENU_MATCH=(-e '// mac-remote: added by' -e '"action":"mac-connect pick"')
+
+say() { printf '==> %s\n' "$*"; }
+warn() { printf 'mac-remote: warning: %s\n' "$*" >&2; }
+die() { printf 'mac-remote: %s\n' "$*" >&2; exit 1; }
+
+temps=()
+trap 'rm -f "${temps[@]}"' EXIT
+
+# put MODE SRC DEST: install SRC at DEST unless it is already identical. Rewriting an unchanged
+# plugin file makes the Omarchy shell reload every plugin.
+put() { cmp -s "$2" "$3" || install -Dm"$1" "$2" "$3"; }
+
+# hyprctl itself, so a failed reload is seen and warned about. The inherited
+# HYPRLAND_INSTANCE_SIGNATURE can be stale (Hyprland restarted since this shell started)
+# or missing (ssh); --instance 0 then reaches the running Hyprland.
+reload_hyprland() {
+  hyprctl reload >/dev/null 2>&1 || hyprctl --instance 0 reload >/dev/null 2>&1 ||
+    warn "could not reload Hyprland; reload it yourself"
+}
+
+# new_temp FILE: a temp file next to FILE in $tmp, removed on exit. Edited files are written
+# back with cat, which keeps their inode, so a symlink into a dotfiles repo stays a symlink.
+new_temp() { tmp=$(mktemp "$1.XXXXXX") && temps+=("$tmp"); }
+
+# menu_remove: drop our marker and row. Nothing to remove is success; if the file can't be read
+# or rewritten in full it is left as it was and menu_remove fails.
+menu_remove() {
+  local rc tmp
+  [[ -f $MENU_FILE ]] || return 0
+  grep -qF "${MENU_MATCH[@]}" "$MENU_FILE" && rc=0 || rc=$?
+  ((rc != 1)) || return 0
+  ((rc == 0)) || return 1
+  new_temp "$MENU_FILE" 2>/dev/null || return 1
+  grep -vF "${MENU_MATCH[@]}" "$MENU_FILE" >"$tmp" && rc=0 || rc=$?
+  ((rc <= 1)) || return 1
+  cat "$tmp" >"$MENU_FILE" || return 1
+  rm -f "$tmp"
+  # enable created the file when there was none: leave nothing behind but braces.
+  if [[ -z $(tr -d '[:space:]{}' <"$MENU_FILE") ]]; then
+    rm -f "$MENU_FILE"
+    rmdir "$(dirname "$MENU_FILE")" 2>/dev/null || true
+  fi
+}
+
+menu_add() {
+  local tmp
+  mkdir -p "$(dirname "$MENU_FILE")"
+  if [[ ! -s $MENU_FILE ]]; then
+    printf '{\n%s\n%s\n}\n' "$MENU_MARK" "$MENU_ROW" >"$MENU_FILE"
+    return
+  fi
+  if grep -qE '^[[:space:]]*"remote"[[:space:]]*:' "$MENU_FILE"; then
+    echo "    $MENU_FILE already has a \"remote\" row"
+    return
+  fi
+  # Insert right after the opening brace: the menu parser drops trailing commas, so the row
+  # can carry one whatever follows it, and whole-line // comments are ignored.
+  # Passed through the environment: awk -v would turn the row's  into another character.
+  new_temp "$MENU_FILE"
+  if MARK="$MENU_MARK" ROW="$MENU_ROW" awk '
+    !done && /^[[:space:]]*\{/ {
+      i = index($0, "{")
+      print substr($0, 1, i); print ENVIRON["MARK"]; print ENVIRON["ROW"]
+      rest = substr($0, i + 1)
+      if (rest ~ /[^[:space:]]/) print rest
+      done = 1; next
+    }
+    { print }
+    END { if (!done) exit 1 }
+  ' "$MENU_FILE" >"$tmp"; then
+    cat "$tmp" >"$MENU_FILE"
+    rm -f "$tmp"
+  else
+    warn "$MENU_FILE has no opening '{'; the Remote row was not added"
+  fi
+}
+
+menu_has_row() { [[ -f $MENU_FILE ]] && grep -qF '"action":"mac-connect pick"' "$MENU_FILE"; }
+
+# Copy the packaged plugin over the user's copy: changed files only, and files the package no
+# longer ships are removed.
+plugin_copy() {
+  local f name
+  for f in "$PLUGIN_SRC"/*; do
+    put 644 "$f" "$PLUGIN_DIR/${f##*/}"
+  done
+  for f in "$PLUGIN_DIR"/*; do
+    name=${f##*/}
+    [[ -e $PLUGIN_SRC/$name ]] || rm -rf "$f"
+  done
+}
+
+# The shell may not have seen the new folder yet, so enabling is retried for a few seconds.
+plugin_enable() {
+  local attempt
+  omarchy-shell -q shell rescanPlugins >/dev/null 2>&1 || true
+  for ((attempt = 0; attempt < 10; attempt++)); do
+    omarchy plugin enable "$PLUGIN_ID" >/dev/null 2>&1 && return 0
+    sleep 0.3
+  done
+  return 1
+}
+
+# plugin_state: enabled, disabled, or unknown when the Omarchy shell can't be asked.
+plugin_state() {
+  local list
+  list=$(omarchy plugin list --json 2>/dev/null) || { echo unknown; return; }
+  jq -r --arg id "$PLUGIN_ID" 'first(.[] | select(.id == $id) | if .enabled then "enabled" else "disabled" end) // "not found"' \
+    <<<"$list" 2>/dev/null || echo unknown
+}
+
+# Copies of mac-remote installed by hand before it was packaged. The module would load twice
+# (every key bound twice), and ~/.local/bin comes before /usr/bin.
+legacy_warnings() {
+  local f found=()
+  # The hand-installed plugin was named <user>.mac-remote.
+  for f in "$config_home/hypr/mac-remote.lua" "$HOME/.local/bin/mac-connect" "$HOME/.local/bin/openssc" \
+    "$config_home"/omarchy/plugins/*.mac-remote; do
+    [[ ! -e $f ]] || found+=("$f")
+  done
+  if [[ -f $config_home/hypr/hyprland.lua ]] && grep -qxF 'require("hypr.mac-remote")' "$config_home/hypr/hyprland.lua"; then
+    found+=("the require(\"hypr.mac-remote\") line in $config_home/hypr/hyprland.lua")
+  fi
+  ((${#found[@]})) || return 0
+  warn "an earlier hand-installed mac-remote is still here and should be removed:"
+  printf '    %s\n' "${found[@]}" >&2
+}
+
+cmd_enable() {
+  [[ -f $MODULE && -f $PLUGIN_SRC/manifest.json ]] ||
+    die "the package is not fully installed ($MODULE, $PLUGIN_SRC); reinstall mac-remote"
+
+  say "Loading the Hyprland module"
+  mkdir -p "$(dirname "$STUB")"
+  # A regular file, not a symlink: Omarchy only loads plain files from the toggles folder.
+  new_temp "$STUB"
+  cat >"$tmp" <<EOF
+-- mac-remote: written by \`mac-remote enable\`, removed by \`mac-remote disable\`.
+-- Runs the packaged module only while it is installed, so removing the package never breaks
+-- the Hyprland config.
+local module = [==[$MODULE]==]
+local file = io.open(module, "r")
+if file then
+  file:close()
+  dofile(module)
+end
+EOF
+  chmod 644 "$tmp"
+  if cmp -s "$tmp" "$STUB"; then rm -f "$tmp"; else mv -f "$tmp" "$STUB"; fi
+
+  say "Adding the Remote row to the Omarchy menu"
+  menu_add
+
+  say "Installing the shell plugin ($PLUGIN_ID)"
+  plugin_copy
+  local enabled=1
+  plugin_enable || enabled=
+
+  say "Reloading Hyprland"
+  reload_hyprland
+  legacy_warnings
+
+  if [[ -z $enabled ]]; then
+    warn "$PLUGIN_ID is in place but not enabled; run 'mac-remote enable' again once the Omarchy shell is running"
+    # Exit 1 so an installer knows to run enable again.
+    exit 1
+  fi
+  echo "mac-remote enabled. Connect with Super+Space → Remote, or Super+Shift+R."
+}
+
+cmd_disable() {
+  local ok=1
+  say "Unloading the Hyprland module"
+  rm -f "$STUB"
+
+  say "Removing the Remote row from the Omarchy menu"
+  if ! menu_remove; then
+    warn "could not edit $MENU_FILE; it is unchanged. Remove its two mac-remote lines yourself"
+    ok=
+  fi
+
+  say "Removing the shell plugin"
+  if [[ -e $PLUGIN_DIR ]]; then
+    omarchy plugin disable "$PLUGIN_ID" >/dev/null 2>&1 ||
+      warn "could not disable $PLUGIN_ID (is the Omarchy shell running?); its folder is removed anyway"
+    rm -rf "$PLUGIN_DIR"
+    omarchy-shell -q shell rescanPlugins >/dev/null 2>&1 || true
+  fi
+
+  say "Reloading Hyprland"
+  reload_hyprland
+  echo "mac-remote disabled. Your Macs ($MACS) and their passwords were kept."
+  [[ -n $ok ]]
+}
+
+cmd_status() {
+  local installed=no hypr=no menu=no plugin=missing macs=none
+  [[ -f $MODULE && -f $PLUGIN_SRC/manifest.json && -x ${MAC_REMOTE_OPENSSC:-/usr/lib/mac-remote/openssc} ]] &&
+    installed=yes
+  [[ -f $STUB ]] && hypr=yes
+  menu_has_row && menu=yes
+  [[ -f $PLUGIN_DIR/manifest.json ]] && plugin="copied, $(plugin_state)"
+  if [[ -f $MACS ]]; then
+    macs="$(jq -r 'if type == "array" then "\(length) saved" else "unreadable" end' "$MACS" 2>/dev/null || echo unreadable)"
+  fi
+  echo "package:      $installed ($SHARE)"
+  echo "hyprland:     $hypr ($STUB)"
+  echo "menu row:     $menu ($MENU_FILE)"
+  echo "shell plugin: $plugin ($PLUGIN_DIR)"
+  echo "macs:         $macs ($MACS)"
+  legacy_warnings
+}
+
+usage() {
+  echo "usage: mac-remote enable | disable | status" >&2
+  exit 2
+}
+
+[[ $EUID -ne 0 ]] || die "run as your normal user, not root: enable and disable change your own config"
+case ${1:-} in
+enable) cmd_enable ;;
+disable) cmd_disable ;;
+status) cmd_status ;;
+-h | --help | help) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' ;;
+*) usage ;;
+esac

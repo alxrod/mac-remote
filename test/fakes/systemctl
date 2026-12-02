@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Fake systemctl: records calls to $FAKE/calls. Nothing here should call it.
+echo "systemctl $*" >>"$FAKE/calls"

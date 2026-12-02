@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Fake: records the prompt, answers with $INPUT (exit 1, like a cancel, when unset).
+echo "$1" >"$FAKE/input.prompt"
+[[ -n ${INPUT:-} ]] || exit 1
+echo "$INPUT"

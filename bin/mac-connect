@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+# mac-connect: pick a Mac, connect to it with openssc, add or remove Macs.
+#
+#   mac-connect [pick]        show the Mac list (the default)
+#   mac-connect connect HOST  connect to a saved Mac
+#   mac-connect ask HOST      prompt for HOST's password on the tty and store it
+#   mac-connect add           add a Mac (from Tailscale, or by address)
+#   mac-connect remove        remove a Mac and its password
+#
+# Macs live in ~/.config/mac-remote/macs.json, passwords only in the keyring.
+# jq programs are single-quoted on purpose: their $names are jq variables, not shell ones.
+# shellcheck disable=SC2016
+set -euo pipefail
+umask 077 # macs.json, state and the openssc log are private
+
+list=${XDG_CONFIG_HOME:-$HOME/.config}/mac-remote/macs.json
+state=${XDG_STATE_HOME:-$HOME/.local/state}/mac-remote
+log=$state/openssc.log
+# The patched openssc the package builds, kept out of PATH so it never clashes with another
+# openssc. MAC_REMOTE_OPENSSC points somewhere else (a source checkout, the tests).
+openssc=${MAC_REMOTE_OPENSSC:-/usr/lib/mac-remote/openssc}
+
+temps=()
+trap 'rm -f "${temps[@]}"' EXIT
+
+fail() {
+  echo "mac-connect: $1" >&2
+  omarchy-notification-send -u critical "Mac remote" "$1" || true
+  exit 1
+}
+
+# ask_then_connect HOST: the shell command a floating terminal runs to ask for HOST's
+# password and then connect. ask needs a terminal to type in, so it always runs there. The
+# connect is detached so the session outlives the terminal when it's closed.
+ask_then_connect() {
+  printf 'mac-connect ask %q && setsid -f mac-connect connect %q </dev/null >/dev/null 2>&1' "$1" "$1"
+}
+
+# problem FILE: why FILE is not a valid Mac list, or nothing. A file with no JSON
+# value (empty or only whitespace) is a valid empty list.
+problem() {
+  jq -rs 'def text: type == "string" and length > 0;
+    def bad: map(select(type != "object" or ([.name, .host, .user] | map(text) | all | not)));
+    if length == 0 then empty
+    elif length != 1 then "must hold one list"
+    elif (.[0] | type) != "array" then "is not a list"
+    else .[0] |
+      if bad | length > 0 then "entry \(bad[0] | tojson) needs name, host and user"
+      elif any(.[]; .scale != null and (.scale | type) != "number") then "scale must be a number"
+      elif any(.[]; .host | test("[@[:space:]]")) then "host \(first(.[] | select(.host | test("[@[:space:]]"))).host) has a space or @"
+      else (group_by(.host)[] | select(length > 1) | "host \(.[0].host) is listed twice") end
+    end' "$1" 2>&1 | head -n1 || true
+}
+
+# Read and validate macs.json into $macs, in file order. Call it from the main
+# shell (not a $(...)), so that fail exits the whole script. A missing file is an empty list.
+load() {
+  local why
+  macs='[]'
+  [[ -e $list ]] || return 0
+  why=$(problem "$list")
+  [[ -z $why ]] || fail "macs.json: $why"
+  macs=$(jq -s '.[0] // []' "$list")
+}
+
+# Write the macs.json that results from applying jq arguments to the list. The
+# result is checked like load checks it, so a bad entry is refused, never saved.
+save() {
+  local tmp why
+  mkdir -p "${list%/*}"
+  tmp=$(mktemp "$list.XXXXXX")
+  temps+=("$tmp")
+  jq "$@" <<<"$macs" >"$tmp" || fail "Could not write macs.json"
+  why=$(problem "$tmp")
+  [[ -z $why ]] || fail "Not saved: $why"
+  mv "$tmp" "$list"
+}
+
+# mac HOST: the saved entry for HOST, or fail.
+mac() { jq -ce --arg h "$1" '.[] | select(.host == $h)' <<<"$macs" || fail "No saved Mac at $1"; }
+
+# pick_mac PROMPT [ROW...]: show the Macs (last-used first) plus ROWs; print the
+# chosen row's label, or its host when it is a Mac. Cancel exits 0 quietly.
+pick_mac() {
+  local prompt=$1 row
+  shift
+  row=$({ jq -r --arg last "$(cat "$state/last" 2>/dev/null || true)" \
+    'sort_by(.host != $last)[] | "\t\(.name)\t\(.user)@\(.host)"' <<<"$macs"; if (($#)); then printf '%s\n' "$@"; fi; } |
+    omarchy-menu-select "$prompt") || exit 0
+  if [[ $row == *$'\t'*@* ]]; then echo "${row##*@}"; else echo "$row"; fi
+}
+
+# reachable HOST: whether HOST accepts a connection on the Screen Sharing port within 5 s.
+# openssc has no connect timeout of its own, so an offline Mac would take over two minutes to fail.
+reachable() {
+  timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$1" 5900 2>/dev/null
+}
+
+# reason FILE: openssc's error from its stderr, on one line. openssc ends with "Error: what",
+# optionally followed by "Caused by:" and indented causes; without that, the last line counts.
+reason() {
+  awk '/^Error: / { msg = substr($0, 8); next }
+    msg == "" || !NF || /^Caused by:$/ { if (NF) last = $0; next }
+    { sub(/^[[:space:]]+([0-9]+: )?/, ""); msg = msg ": " $0 }
+    END { if (msg == "") { sub(/^[[:space:]]+/, "", last); msg = last }; print msg }' "$1"
+}
+
+# openssc's answers to a wrong password: macOS 27 sends a short proof, others may say so outright.
+wrong_password='^Error: (short proof|empty proof|server M2 verification failed|authentication failed)'
+
+ask() { # host
+  local name
+  name=$(mac "$1" | jq -r .name)
+  secret-tool store --label="Mac remote: $name" service mac-remote host "$1"
+}
+
+connect() { # host
+  local entry name password errors rc=0 why
+  entry=$(mac "$1")
+  name=$(jq -r .name <<<"$entry")
+  [[ -x $openssc ]] || fail "openssc is not installed at $openssc. Reinstall the mac-remote package."
+  reachable "$1" || fail "Can't reach $name ($1). Check that it's awake, online and sharing its screen."
+  password=$(secret-tool lookup service mac-remote host "$1" || true)
+  if [[ -z $password ]]; then
+    omarchy-launch-floating-terminal-with-presentation "$(ask_then_connect "$1")"
+    return 0
+  fi
+  omarchy-notification-send --transient "Mac remote" "Connecting to ${name}…" || true
+  mkdir -p "$state"
+  echo "$1" >"$state/last"
+  errors=$(mktemp)
+  temps+=("$errors")
+  SS_PASSWORD=$password "$openssc" --host "$1" --user "$(jq -r .user <<<"$entry")" \
+    --scale "$(jq -r '.scale // 0.5' <<<"$entry")" 2>"$errors" || rc=$?
+  cat "$errors" >>"$log"
+  # Keep the log from growing forever: past 4000 lines, keep the newest 2000.
+  if (($(wc -l <"$log") > 4000)); then
+    tail -n 2000 "$log" >"$log.trim" && mv "$log.trim" "$log"
+  fi
+  if ((rc != 0)); then
+    why=$(reason "$errors")
+    why=${why:-openssc exited with status $rc}
+    if grep -q '^connected:' "$errors"; then
+      omarchy-notification-send -u critical "Mac remote" "Session with $name ended: $why"
+    elif grep -qE "$wrong_password" "$errors"; then
+      omarchy-notification-send -u critical "Mac remote" "Wrong password for $name" \
+        --action "Re-enter password" omarchy-launch-floating-terminal-with-presentation "$(ask_then_connect "$1")"
+    else
+      omarchy-notification-send -u critical "Mac remote" "Could not connect to $name: $why"
+    fi
+  fi
+  return "$rc"
+}
+
+add() {
+  local row name host user=${USER:-$(id -un)}
+  row=$({
+    tailscale status --json 2>/dev/null | jq -r '(.Peer // {})[] | select(.OS == "macOS")
+      | "\t\(.HostName)\t\(.TailscaleIPs[0])\(if .Online then "" else " (offline)" end)"' || true
+    printf '\t%s\n' "Enter address manually…"
+  } | omarchy-menu-select "Add Mac") || exit 0
+  if [[ $row == *$'\t'* ]]; then
+    name=${row%%$'\t'*}
+    host=${row#*$'\t'}
+    host=${host%% *}
+  else
+    host=$(omarchy-menu-input "Mac address") || exit 0
+    host=${host//[[:space:]]/}
+    [[ -n $host ]] || exit 0
+    if [[ $host == *@* ]]; then user=${host%@*} host=${host##*@}; fi
+    name=$host
+  fi
+  save --arg n "$name" --arg h "$host" --arg u "$user" \
+    'if any(.[]; .host == $h) then . else . + [{name: $n, host: $h, user: $u}] end'
+  load
+  connect "$host"
+}
+
+remove() {
+  local host name
+  host=$(pick_mac "Remove Mac")
+  [[ -n $host ]] || exit 0
+  name=$(mac "$host" | jq -r .name)
+  save --arg h "$host" 'map(select(.host != $h))'
+  secret-tool clear service mac-remote host "$host" || true
+  omarchy-notification-send "Mac remote" "Removed $name"
+}
+
+pick() {
+  local choice
+  choice=$(pick_mac "Remote" $'＋\tAdd Mac…' $'−\tRemove Mac…')
+  case $choice in
+  "Add Mac…") add ;;
+  "Remove Mac…") remove ;;
+  ?*) connect "$choice" ;;
+  esac
+}
+
+load
+case ${1:-pick} in
+pick) pick ;;
+connect) connect "${2:?usage: mac-connect connect HOST}" ;;
+ask) ask "${2:?usage: mac-connect ask HOST}" ;;
+add) add ;;
+remove) remove ;;
+*)
+  echo "usage: mac-connect [pick | connect HOST | ask HOST | add | remove]" >&2
+  exit 2
+  ;;
+esac

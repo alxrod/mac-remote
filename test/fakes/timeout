@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Fake timeout, used only by mac-connect's reachability probe: records the call in
+# $FAKE/probes and never touches the network. The Mac is unreachable while $FAKE/unreachable exists.
+echo "$*" >>"$FAKE/probes"
+[[ ! -e $FAKE/unreachable ]] || exit 124

@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Fake omarchy-shell: records calls to $FAKE/calls.
+echo "omarchy-shell $*" >>"$FAKE/calls"
