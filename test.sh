@@ -14,5 +14,7 @@ echo "-- hypr/mac-remote.lua"
 lua test/mac-remote_test.lua
 echo "-- packaging"
 bash test/packaging.sh
+echo "-- install.sh"
+bash test/install.sh
 echo "-- ci/release-manifest.py"
 bash test/release.sh
