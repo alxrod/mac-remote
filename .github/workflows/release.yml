@@ -3,8 +3,9 @@
 # packages, manifest.json, SHA256SUMS and install.sh.
 #
 # Run by hand (Actions → release → Run workflow, or `gh workflow run release.yml --ref <branch>`),
-# it is a dry run: the same builds and the same release folder, uploaded as workflow artifacts
-# and published nowhere.
+# or on a pull request that changes the recipe, the build or the installer, it is a dry run: the
+# same builds and the same release folder, uploaded as workflow artifacts and published nowhere.
+# (GitHub only runs workflow_dispatch for workflows already on the default branch.)
 #
 # Only the repo and GITHUB_TOKEN: no other secrets.
 name: release
@@ -13,6 +14,13 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+  pull_request:
+    paths:
+      - packaging/**
+      - openssc/**
+      - ci/**
+      - install.sh
+      - .github/workflows/release.yml
 
 permissions:
   contents: read

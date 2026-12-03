@@ -171,7 +171,7 @@ The tests are sealed: each runs in a scratch `HOME`, with fake `omarchy`, `omarc
 ## Releases
 
 1. Bump `pkgver` (or `pkgrel`) in [`packaging/PKGBUILD`](packaging/PKGBUILD) and merge.
-2. Tag `v<pkgver>` and push the tag. [`release.yml`](.github/workflows/release.yml) builds the x86_64 and aarch64 packages ([`ci/build-release.sh`](ci/build-release.sh)) and publishes the GitHub release with them, `manifest.json`, `SHA256SUMS` and `install.sh`. Running the workflow by hand (`gh workflow run release.yml --ref <branch>`) is a dry run: the same builds, kept as workflow artifacts, nothing published.
+2. Tag `v<pkgver>` and push the tag. [`release.yml`](.github/workflows/release.yml) builds the x86_64 and aarch64 packages ([`ci/build-release.sh`](ci/build-release.sh)) and publishes the GitHub release with them, `manifest.json`, `SHA256SUMS` and `install.sh`. Running the workflow by hand (`gh workflow run release.yml --ref <branch>`), and on pull requests that change the recipe, the build or the installer, is a dry run: the same builds, kept as workflow artifacts, nothing published.
 3. For the AUR: [`packaging/aur/release.sh`](packaging/aur/release.sh) writes `packaging/aur/mac-remote/` (the same PKGBUILD with the tag's tarball and its sha256, and `.SRCINFO`); push that folder to `ssh://aur@aur.archlinux.org/mac-remote.git`.
 
 ## Limits and risks
