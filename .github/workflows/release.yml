@@ -1,0 +1,127 @@
+# A tag v<pkgver> builds mac-remote for x86_64 and aarch64 (ci/build-release.sh, in Arch containers
+# set up like an Omarchy rc install) and publishes the GitHub release install.sh downloads: the two
+# packages, manifest.json, SHA256SUMS and install.sh.
+#
+# Run by hand (Actions → release → Run workflow, or `gh workflow run release.yml --ref <branch>`),
+# it is a dry run: the same builds and the same release folder, uploaded as workflow artifacts
+# and published nowhere.
+#
+# Only the repo and GITHUB_TOKEN: no other secrets.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag is the PKGBUILD's version
+        if: github.ref_type == 'tag'
+        run: |
+          pkgver=$(sed -n 's/^pkgver=//p' packaging/PKGBUILD)
+          if [[ "v$pkgver" != "$GITHUB_REF_NAME" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME, but packaging/PKGBUILD has pkgver=$pkgver"
+            exit 1
+          fi
+      - name: Build
+        env:
+          FRESH_IMAGE: '1'
+          ARCH: ${{ matrix.arch }}
+        run: ci/build-release.sh "$ARCH" "out/$ARCH"
+      - name: Contents
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: grep -v '/$' "out/$ARCH/contents-$ARCH.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.arch }}
+          path: |
+            out/*/*.pkg.tar.zst
+            out/*/fragment-*.json
+            out/*/contents-*.txt
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs-${{ matrix.arch }}
+          path: out/*/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  publish:
+    name: ${{ github.ref_type == 'tag' && 'publish' || 'release folder (dry run)' }}
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: packages-*
+          path: dist
+      - name: manifest.json and SHA256SUMS
+        run: |
+          pkgver=$(sed -n 's/^pkgver=//p' packaging/PKGBUILD)
+          pkgrel=$(sed -n 's/^pkgrel=//p' packaging/PKGBUILD)
+          tag=$GITHUB_REF_NAME
+          [[ $GITHUB_REF_TYPE == tag ]] || tag=v$pkgver
+          mapfile -t fragments < <(find dist -name 'fragment-*.json' | sort)
+          python3 ci/release-manifest.py --out release --tag "$tag" --version "$pkgver-$pkgrel" \
+            --asset install.sh "${fragments[@]}"
+          cp install.sh release/
+          (cd release && sha256sum -c SHA256SUMS)
+          cat release/manifest.json
+      - name: Keep the release folder (dry run)
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dry-run
+          path: release/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        # A draft until every asset is there: releases/latest only moves once install.sh and
+        # manifest.json can be downloaded. A rerun replaces the assets of a release that exists.
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --verify-tag --title "mac-remote $TAG" --notes "$(cat <<NOTES
+          Install or update on Omarchy (x86_64 or aarch64):
+
+          \`\`\`
+          curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/install.sh | bash
+          \`\`\`
+
+          The packages aren't signed: install.sh checks each against the sha256 in manifest.json,
+          and SHA256SUMS has the same sums.
+          NOTES
+          )"
+          fi
+          gh release upload "$TAG" --clobber release/*.pkg.tar.zst
+          gh release upload "$TAG" --clobber release/install.sh release/SHA256SUMS release/manifest.json
+          gh release edit "$TAG" --draft=false --latest
