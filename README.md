@@ -10,21 +10,43 @@ Control a Mac from an [Omarchy](https://omarchy.org) laptop with nothing install
 
 ## Install
 
-From the AUR recipe in this repo (the package builds openssc from source with `cargo`, which takes a minute or two):
+On the laptop, as your own user (not root):
+
+```sh
+curl -fsSL https://github.com/alxrod/mac-remote/releases/latest/download/install.sh | bash
+```
+
+The installer:
+
+1. checks that this is Omarchy on x86_64 or aarch64 with Hyprland 0.57 or later;
+2. downloads the latest release's `manifest.json` and the package built for your CPU, and checks the package against the sha256 in the manifest (the packages aren't signed; `SHA256SUMS` in the release lists the same sums);
+3. installs it with one `sudo pacman -U` (skipped when that version is already installed);
+4. runs `mac-remote enable` as you (below), then says what to do next.
+
+Options: `--version 0.1.0` installs that release instead of the latest, and `--no-enable` skips step 4. Piped, they go after `bash -s --`, as in `… | bash -s -- --no-enable`. To read it first: `curl -fsSLO https://github.com/alxrod/mac-remote/releases/latest/download/install.sh`, then `less install.sh && bash install.sh`. Run it again to update.
+
+The packages are built from this repo by GitHub Actions ([`release.yml`](.github/workflows/release.yml)), in Arch containers set up like Omarchy's rc channel.
+
+### Build it yourself
+
+The recipe builds this checkout (openssc is downloaded and compiled with `cargo`, which takes a minute or two):
 
 ```sh
 git clone https://github.com/alxrod/mac-remote
-cd mac-remote/packaging/aur/mac-remote
+cd mac-remote/packaging
 makepkg -si
+mac-remote enable
 ```
 
-Then turn it on for your user. This is the only step that touches your config, and it doesn't need `sudo`:
+### mac-remote enable
+
+The installer runs this for you. It's the only step that touches your config, and it doesn't need `sudo`:
 
 ```sh
 mac-remote enable
 ```
 
-`enable` loads the Hyprland module, adds **Remote** to the Omarchy menu, installs and enables the shell plugin, and reloads Hyprland. It's safe to re-run. After a package upgrade, run it again to refresh your copy of the shell plugin; the Hyprland module is picked up on the next Hyprland reload by itself.
+`enable` loads the Hyprland module, adds **Remote** to the Omarchy menu, installs and enables the shell plugin, and reloads Hyprland. It's safe to re-run. After a package upgrade, run it again to refresh your copy of the shell plugin (the installer does); the Hyprland module is picked up on the next Hyprland reload by itself.
 
 `mac-remote status` shows what is installed and enabled. `mac-remote disable` undoes `enable`.
 
@@ -144,7 +166,13 @@ To also delete your Macs and their passwords: `rm -r ~/.config/mac-remote ~/.loc
 ./test.sh
 ```
 
-The tests are sealed: each runs in a scratch `HOME`, with fake `omarchy`, `omarchy-shell`, `omarchy-menu-*`, `hyprctl`, `systemctl`, `tailscale`, keyring and openssc commands first on `PATH`, and every other real `omarchy*` and `hypr*` command blocked. They never touch the desktop, your config or your keyring. They need `bash`, `jq` and `lua`; with `makepkg` installed they also check `.SRCINFO` against the PKGBUILD. Lint with `shellcheck -x bin/* test.sh test/*.sh test/fakes/*`.
+The tests are sealed: each runs in a scratch `HOME`, with fake `omarchy`, `omarchy-shell`, `omarchy-menu-*`, `hyprctl`, `systemctl`, `tailscale`, keyring and openssc commands first on `PATH`, and every other real `omarchy*` and `hypr*` command blocked, as are `sudo`, `pacman` and `makepkg`. The installer's tests add fake `curl`, `pacman`, `sudo` and `mac-remote` and serve a release from a scratch folder. They never touch the desktop, your config, your keyring or the network. They need `bash`, `jq` and `lua`; with `python3` they also test the installer and the release manifest, and with `makepkg` they write the AUR recipe and check its `.SRCINFO`. Lint with `shellcheck -x bin/* install.sh ci/*.sh packaging/aur/release.sh test.sh test/*.sh test/fakes/*`.
+
+## Releases
+
+1. Bump `pkgver` (or `pkgrel`) in [`packaging/PKGBUILD`](packaging/PKGBUILD) and merge.
+2. Tag `v<pkgver>` and push the tag. [`release.yml`](.github/workflows/release.yml) builds the x86_64 and aarch64 packages ([`ci/build-release.sh`](ci/build-release.sh)) and publishes the GitHub release with them, `manifest.json`, `SHA256SUMS` and `install.sh`. Running the workflow by hand (`gh workflow run release.yml --ref <branch>`), and on pull requests that change the recipe, the build or the installer, is a dry run: the same builds, kept as workflow artifacts, nothing published.
+3. For the AUR: [`packaging/aur/release.sh`](packaging/aur/release.sh) writes `packaging/aur/mac-remote/` (the same PKGBUILD with the tag's tarball and its sha256, and `.SRCINFO`); push that folder to `ssh://aur@aur.archlinux.org/mac-remote.git`.
 
 ## Limits and risks
 
