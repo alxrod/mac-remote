@@ -28,7 +28,8 @@ check "the openssc archive has a real checksum" eq "$(grep -cE '^[0-9a-f]{64}$' 
 check "no SKIP checksums" lacks "SKIP" "$recipe/PKGBUILD"
 check "x86_64 and aarch64" eq "$(pkgvar arch | tr '\n' ' ')" "x86_64 aarch64 "
 check "no -debug package (build paths are remapped instead)" has "'!debug'" "$recipe/PKGBUILD"
-check "the patch to apply is in the repo" exists "$repo/openssc/0001-Tag-the-window-with-the-Mac-screen-shape.patch"
+check "the patches to apply are in the repo" exists "$repo/openssc/0001-Tag-the-window-with-the-Mac-screen-shape.patch"
+check "the edge-tile fix is in the repo" exists "$repo/openssc/0002-Clip-MVS-tiles-that-overhang-the-framebuffer-edge.patch"
 check "openssc's own license is kept" grep -q 'Copyright (c) 2026 Taisuke Yamada' "$repo/openssc/LICENSE"
 
 # The AUR recipe, from a stand-in for the v$pkgver tarball --------------------------------------
