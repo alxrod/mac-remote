@@ -1,0 +1,233 @@
+From 91920abd25bc56d3c8d2a1ebd17a0ddaf29e25cb Mon Sep 17 00:00:00 2001
+From: Antonio Rodriguez <>
+Date: Sat, 5 Dec 2026 10:57:10 -0500
+Subject: [PATCH] Clip MVS tiles that overhang the framebuffer edge
+
+The decoder writes whole 8x8 tiles, but a framebuffer whose width or
+height is not a multiple of 8 has edge tiles that overhang it: a
+2940x1912 MacBook screen is 1470x956 at scale 0.5, and 2940 wide at
+scale 1. A tile on the last row then writes past the end of the buffer
+and the decode thread panics ("range end index 5621312 out of range for
+slice of length 5621280"), leaving the window black; a tile on the
+right edge of any other row wraps into the start of the next.
+
+Every tile writer (render_coeff_to, fill_tile_at, fill_span,
+copy_tile_at, copy_tile_from_offset, decode_bitmap) now writes only the
+part of the tile inside the framebuffer. decode_bitmap still reads the
+bits of rows below the edge, so the payload stays in step.
+---
+ crates/rfb-proto/src/mvs.rs | 132 ++++++++++++++++++++++++++++--------
+ 1 file changed, 105 insertions(+), 27 deletions(-)
+
+diff --git a/crates/rfb-proto/src/mvs.rs b/crates/rfb-proto/src/mvs.rs
+index dcb96cb..af07291 100644
+--- a/crates/rfb-proto/src/mvs.rs
++++ b/crates/rfb-proto/src/mvs.rs
+@@ -1427,14 +1427,15 @@ impl MvsDecoder {
+                 *word = Chroma::new(cb, cr).bgrx(sample);
+             }
+         }
++        let (cols, rows) = tile_extent(fb.len(), stride, x, y);
+         let mut line = [0u8; TILE * 4];
+-        for (row, words) in words.chunks_exact(TILE).enumerate() {
++        for (row, words) in words.chunks_exact(TILE).take(rows).enumerate() {
+             for (chunk, &word) in line.chunks_exact_mut(4).zip(words.iter()) {
+                 let bytes = word.to_le_bytes();
+                 chunk.copy_from_slice(&bytes);
+             }
+-            let dst = (y + row) * stride + x * 4;
+-            fb[dst..dst + TILE * 4].copy_from_slice(&line);
++            let dst = tile_row(stride, x, y, row);
++            fb[dst..dst + cols * 4].copy_from_slice(&line[..cols * 4]);
+         }
+     }
+ 
+@@ -1792,6 +1793,20 @@ fn refine(
+     Ok((out, ring))
+ }
+ 
++/// The part of the 8x8 tile at `(x, y)` inside the framebuffer, as
++/// `(columns, rows)`. Tiles on the right and bottom edges overhang a
++/// framebuffer whose size is not a multiple of 8 (e.g. 1470x956, a 2940x1912
++/// screen at scale 0.5); only the part inside it is written.
++#[inline(always)]
++fn tile_extent(fb_len: usize, stride: usize, x: usize, y: usize) -> (usize, usize) {
++    if stride == 0 {
++        return (0, 0);
++    }
++    let cols = TILE.min((stride / 4).saturating_sub(x));
++    let rows = TILE.min((fb_len / stride).saturating_sub(y));
++    (cols, rows)
++}
++
+ /// Byte offset of one tile row.
+ #[inline(always)]
+ fn tile_row(stride: usize, x: usize, y: usize, row: usize) -> usize {
+@@ -1804,9 +1819,10 @@ fn fill_tile_at(fb: &mut [u8], stride: usize, x: usize, y: usize, pixel: [u8; 4]
+     for chunk in row.chunks_exact_mut(4) {
+         chunk.copy_from_slice(&pixel);
+     }
+-    for r in 0..TILE {
++    let (cols, rows) = tile_extent(fb.len(), stride, x, y);
++    for r in 0..rows {
+         let dst = tile_row(stride, x, y, r);
+-        fb[dst..dst + TILE * 4].copy_from_slice(&row);
++        fb[dst..dst + cols * 4].copy_from_slice(&row[..cols * 4]);
+     }
+ }
+ 
+@@ -1823,15 +1839,16 @@ fn fill_span(fb: &mut [u8], stride: usize, x: usize, y: usize, tiles: usize, pix
+     // A rect whose width is not a multiple of the tile edge would otherwise
+     // run the span into the next row; clamp to what the row can hold.
+     let bytes = (tiles * TILE * 4).min(stride.saturating_sub(x * 4));
+-    for row in 0..TILE {
++    let (_, rows) = tile_extent(fb.len(), stride, x, y);
++    for row in 0..rows {
+         let dst = tile_row(stride, x, y, row);
+         let out = &mut fb[dst..dst + bytes];
+         let mut chunks = out.chunks_exact_mut(wide.len());
+         for chunk in &mut chunks {
+             chunk.copy_from_slice(&wide);
+         }
+-        for chunk in chunks.into_remainder().chunks_exact_mut(TILE * 4) {
+-            chunk.copy_from_slice(&narrow);
++        for chunk in chunks.into_remainder().chunks_mut(TILE * 4) {
++            chunk.copy_from_slice(&narrow[..chunk.len()]);
+         }
+     }
+ }
+@@ -1853,11 +1870,12 @@ fn copy_tile_at(
+     if sx + TILE > stride / 4 || sy + TILE > fb_h {
+         return false;
+     }
+-    for r in 0..TILE {
++    let (cols, rows) = tile_extent(fb.len(), stride, x, y);
++    for r in 0..rows {
+         let src = tile_row(stride, sx, sy, r);
+         let dst = tile_row(stride, x, y, r);
+         if src != dst {
+-            fb.copy_within(src..src + TILE * 4, dst);
++            fb.copy_within(src..src + cols * 4, dst);
+         }
+     }
+     true
+@@ -1868,10 +1886,11 @@ fn copy_tile_from_offset(fb: &mut [u8], stride: usize, offset: usize, x: usize,
+     if offset + 7 * stride + TILE * 4 > fb.len() {
+         return;
+     }
+-    for row in 0..TILE {
++    let (cols, rows) = tile_extent(fb.len(), stride, x, y);
++    for row in 0..rows {
+         let src = offset + row * stride;
+         let dst = tile_row(stride, x, y, row);
+-        fb.copy_within(src..src + TILE * 4, dst);
++        fb.copy_within(src..src + cols * 4, dst);
+     }
+ }
+ 
+@@ -1885,23 +1904,27 @@ fn decode_bitmap(
+     y: usize,
+ ) -> Result<()> {
+     let mask = payload.read(8)? as u8;
++    let (cols, rows) = tile_extent(fb.len(), stride, x, y);
+     for row in 0..TILE {
+-        let dst = tile_row(stride, x, y, row);
+-        let line = &mut fb[dst..dst + TILE * 4];
+-        if mask & (0x80 >> row) != 0 {
+-            for col in 0..TILE {
+-                line[col * 4..col * 4 + 4].copy_from_slice(&colours[0]);
+-            }
++        // A set mask bit is a row of colour 0; otherwise the row's bits
++        // follow. Rows below the framebuffer are still read off the payload.
++        let bits = if mask & (0x80 >> row) != 0 {
++            0xff
+         } else {
+-            let bits = payload.read(8)? as u8;
+-            for col in 0..TILE {
+-                let pixel = if bits & (0x80 >> col) != 0 {
+-                    colours[0]
+-                } else {
+-                    colours[1]
+-                };
+-                line[col * 4..col * 4 + 4].copy_from_slice(&pixel);
+-            }
++            payload.read(8)? as u8
++        };
++        if row >= rows {
++            continue;
++        }
++        let dst = tile_row(stride, x, y, row);
++        let line = &mut fb[dst..dst + cols * 4];
++        for col in 0..cols {
++            let pixel = if bits & (0x80 >> col) != 0 {
++                colours[0]
++            } else {
++                colours[1]
++            };
++            line[col * 4..col * 4 + 4].copy_from_slice(&pixel);
+         }
+     }
+     Ok(())
+@@ -2718,4 +2741,59 @@ mod tests {
+             .unwrap();
+         assert!(max_diff <= 1, "max channel diff {max_diff} over the capture");
+     }
++
++    /// A framebuffer whose size is not a multiple of 8 (a 2940x1912 screen at
++    /// scale 0.5 is 1470x956) has edge tiles that overhang it. Every tile
++    /// writer must clip them instead of panicking on the last row or wrapping
++    /// the overhang into the next row.
++    #[test]
++    fn edge_tiles_are_clipped() {
++        const W: usize = 12;
++        const H: usize = 12;
++        let stride = W * 4;
++        let px = |fb: &[u8], x: usize, y: usize| -> [u8; 4] {
++            fb[y * stride + x * 4..y * stride + x * 4 + 4].try_into().unwrap()
++        };
++        let red = [0, 0, 0xff, 0];
++        let blue = [0xff, 0, 0, 0];
++
++        // Corner tile: 4x4 of it is inside.
++        let mut fb = vec![0u8; stride * H];
++        fill_tile_at(&mut fb, stride, 8, 8, red);
++        assert_eq!(px(&fb, 11, 11), red);
++        assert_eq!(px(&fb, 7, 11), [0; 4]);
++
++        // Right-edge tile on the top row must not wrap into the next row.
++        let mut fb = vec![0u8; stride * H];
++        fill_tile_at(&mut fb, stride, 8, 0, red);
++        assert_eq!(px(&fb, 11, 0), red);
++        assert_eq!(px(&fb, 0, 1), [0; 4]);
++
++        let mut fb = vec![0u8; stride * H];
++        fill_span(&mut fb, stride, 0, 8, 2, red);
++        assert_eq!(px(&fb, 11, 11), red);
++
++        let mut fb = vec![0u8; stride * H];
++        fill_tile_at(&mut fb, stride, 0, 0, blue);
++        assert!(copy_tile_at(&mut fb, stride, 0, 0, 8, 8));
++        assert_eq!(px(&fb, 11, 11), blue);
++        copy_tile_from_offset(&mut fb, stride, 0, 8, 0);
++        assert_eq!(px(&fb, 11, 3), blue);
++        assert_eq!(px(&fb, 0, 1), blue);
++
++        // A bitmap tile still consumes all eight rows of payload: mask 0xf0
++        // means rows 0-3 (the visible ones) are colour 0 and rows 4-7, below
++        // the framebuffer, carry a byte each.
++        let mut fb = vec![0u8; stride * H];
++        let body = [0xf0, 0x00, 0x00, 0x00, 0x00, 0xa5];
++        let mut payload = BitReader::new(&body);
++        decode_bitmap(&mut payload, &[red, blue], &mut fb, stride, 8, 8).unwrap();
++        assert_eq!(px(&fb, 11, 11), red);
++        assert_eq!(payload.read(8).unwrap(), 0xa5);
++
++        let dec = MvsDecoder::new(W as u16, H as u16);
++        let mut fb = vec![0u8; stride * H];
++        dec.render_coeff_to(&[0; 192], &mut fb, stride, 8, 8);
++        dec.render_coeff_to(&[0; 192], &mut fb, stride, 8, 0);
++    }
+ }
+-- 
+2.56.1
+

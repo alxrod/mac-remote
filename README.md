@@ -78,6 +78,8 @@ A notification says which way keys are going whenever that changes.
 
 The package's openssc tags its window `aspect:<width>x<height>` with the Mac's screen size, and updates the tag if the Mac changes resolution. [omarchy-canvas](https://github.com/alxrod/omarchy-canvas) keeps tagged windows at that shape in every tiled layout, so the Mac's screen is never stretched. Without it, the tag has no effect. The change is carried as [`openssc/0001-Tag-the-window-with-the-Mac-screen-shape.patch`](openssc/0001-Tag-the-window-with-the-Mac-screen-shape.patch).
 
+The package's openssc also clips the decoder's 8×8 tiles at the edge of the picture. Without that, a Mac whose screen size (after `scale`) isn't a multiple of 8, such as a 2940×1912 MacBook screen, crashes the decoder on the first frame and leaves the window black. That change is [`openssc/0002-Clip-MVS-tiles-that-overhang-the-framebuffer-edge.patch`](openssc/0002-Clip-MVS-tiles-that-overhang-the-framebuffer-edge.patch).
+
 ## The Mac list
 
 `~/.config/mac-remote/macs.json` is a list you can edit by hand. It's yours: the package never ships or removes it.
@@ -183,4 +185,4 @@ The tests are sealed: each runs in a scratch `HOME`, with fake `omarchy`, `omarc
 
 ## License
 
-MIT, see [LICENSE](LICENSE). openssc is by Taisuke Yamada, also under the MIT License ([openssc/LICENSE](openssc/LICENSE)); the patch in `openssc/` is a change to it.
+MIT, see [LICENSE](LICENSE). openssc is by Taisuke Yamada, also under the MIT License ([openssc/LICENSE](openssc/LICENSE)); the patches in `openssc/` are changes to it.
